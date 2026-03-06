@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(pip3 install -q fastapi uvicorn httpx pydantic pydantic-settings aiosqlite python-dotenv)"
+    ]
+  }
+}

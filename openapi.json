@@ -1,0 +1,866 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "AI Budget Proxy",
+    "description": "OpenAI-compatible proxy API with per-key daily USD budget enforcement.\n\nActs as a drop-in base-URL replacement for any OpenAI SDK client. Requests are forwarded to the correct upstream provider based on model prefix:\n- `gpt-*` → OpenAI\n- `claude-*` → Anthropic\n- `gemini-*` → Google Gemini\n\nUpstream provider API keys are managed server-side and are never visible to callers. Every request is authenticated with a proxy API key. An optional `X-Budget-Limit` header enforces a daily USD spending cap — once the accumulated spend for the current UTC day meets the limit, further requests are blocked with HTTP 429 before any provider cost is incurred.",
+    "version": "1.0.0",
+    "contact": {
+      "name": "AI Budget Proxy",
+      "url": "https://github.com/your-org/ai-budget-proxy"
+    },
+    "license": {
+      "name": "MIT",
+      "url": "https://opensource.org/licenses/MIT"
+    }
+  },
+  "servers": [
+    {
+      "url": "https://your-proxy.railway.app",
+      "description": "Railway production deployment (update URL after deploying)"
+    },
+    {
+      "url": "http://localhost:8000",
+      "description": "Local development"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "Chat",
+      "description": "OpenAI-compatible chat completions with provider routing and budget enforcement"
+    },
+    {
+      "name": "Budget",
+      "description": "Per-key daily spend tracking and budget status"
+    },
+    {
+      "name": "Operations",
+      "description": "Service health and operational metadata"
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "Proxy API Key",
+        "description": "Your proxy API key, set as `PROXY_API_KEY` in the proxy's environment variables.\n\nPass it as an HTTP Bearer token:\n```\nAuthorization: Bearer <your-proxy-api-key>\n```\nUpstream provider keys (OpenAI, Anthropic, Gemini) are stored server-side and are never required or exposed here."
+      }
+    },
+    "parameters": {
+      "XBudgetLimit": {
+        "name": "X-Budget-Limit",
+        "in": "header",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "pattern": "^\\d+(\\.\\d+)?$",
+          "example": "1.00"
+        },
+        "description": "Daily spending limit in USD expressed as a positive decimal string (e.g. `'1.00'`, `'0.50'`, `'10.00'`).\n\n- Requests are blocked with HTTP **429** once accumulated spend for the current UTC calendar day meets or exceeds this value.\n- Takes precedence over the server-side `DEFAULT_BUDGET_LIMIT` environment variable.\n- Must be greater than zero; malformed or non-positive values return HTTP **400**.\n- If omitted, the server default is applied (or spend is unlimited if no default is configured).\n- The budget resets at **UTC midnight** each day."
+      }
+    },
+    "schemas": {
+      "ChatMessage": {
+        "type": "object",
+        "required": [
+          "role",
+          "content"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "system",
+              "user",
+              "assistant"
+            ],
+            "description": "The role of the message author. `system` sets the assistant's behaviour; `user` is the human turn; `assistant` is a prior model turn.",
+            "example": "user"
+          },
+          "content": {
+            "type": "string",
+            "description": "The text content of the message.",
+            "example": "Explain the proxy pattern in software design."
+          }
+        },
+        "example": {
+          "role": "user",
+          "content": "What is the capital of France?"
+        }
+      },
+      "ChatCompletionRequest": {
+        "type": "object",
+        "required": [
+          "model",
+          "messages"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "Model identifier. The prefix determines the upstream provider:\n- `gpt-*` → OpenAI\n- `claude-*` → Anthropic\n- `gemini-*` → Google Gemini\n\nThe model must also have an entry in the proxy's pricing table; requests for models with no pricing configuration return HTTP 400.",
+            "example": "gpt-4o-mini"
+          },
+          "messages": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/ChatMessage"
+            },
+            "description": "The conversation history. Must contain at least one message."
+          },
+          "temperature": {
+            "type": "number",
+            "format": "float",
+            "minimum": 0.0,
+            "maximum": 2.0,
+            "default": 1.0,
+            "description": "Sampling temperature. Higher values produce more varied output. Lower values are more deterministic. Support varies by model.",
+            "example": 0.7
+          },
+          "max_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Maximum number of tokens to generate in the response. Required by Anthropic; optional for OpenAI and Gemini.",
+            "example": 256
+          },
+          "stream": {
+            "type": "boolean",
+            "default": false,
+            "description": "Streaming is **not supported**. Setting `stream: true` returns HTTP **501**. Always omit this field or explicitly set it to `false`."
+          }
+        }
+      },
+      "UsageInfo": {
+        "type": "object",
+        "required": [
+          "prompt_tokens",
+          "completion_tokens",
+          "total_tokens"
+        ],
+        "description": "Token consumption for the request. Used to calculate the USD cost applied to the daily budget.",
+        "properties": {
+          "prompt_tokens": {
+            "type": "integer",
+            "description": "Number of tokens in the input (system prompt + conversation history).",
+            "example": 48
+          },
+          "completion_tokens": {
+            "type": "integer",
+            "description": "Number of tokens generated by the model in the response.",
+            "example": 32
+          },
+          "total_tokens": {
+            "type": "integer",
+            "description": "Sum of `prompt_tokens` and `completion_tokens`.",
+            "example": 80
+          }
+        }
+      },
+      "ChatChoice": {
+        "type": "object",
+        "required": [
+          "index",
+          "message"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "description": "Zero-based index of this choice in the response list. Typically `0` for single-completion requests.",
+            "example": 0
+          },
+          "message": {
+            "$ref": "#/components/schemas/ChatMessage"
+          },
+          "finish_reason": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              "stop",
+              "length",
+              "content_filter"
+            ],
+            "description": "The reason the model stopped generating tokens:\n- `stop` — natural end of response\n- `length` — `max_tokens` limit reached\n- `content_filter` — response blocked by safety system\n- `null` — reason unknown or not provided by upstream",
+            "example": "stop"
+          }
+        }
+      },
+      "ChatCompletionResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "object",
+          "created",
+          "model",
+          "choices",
+          "usage"
+        ],
+        "description": "OpenAI-compatible chat completion response. Returned for all providers — Anthropic and Gemini responses are normalized into this schema by the proxy.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Unique identifier for this completion. Sourced from the upstream provider where available; otherwise a UUID generated by the proxy.",
+            "example": "chatcmpl-abc123xyz"
+          },
+          "object": {
+            "type": "string",
+            "enum": [
+              "chat.completion"
+            ],
+            "description": "Object type. Always `chat.completion`.",
+            "example": "chat.completion"
+          },
+          "created": {
+            "type": "integer",
+            "description": "Unix timestamp (seconds since epoch) when the completion was created.",
+            "example": 1741212345
+          },
+          "model": {
+            "type": "string",
+            "description": "The model that generated the response. May differ from the requested model if the provider resolves an alias (e.g. `gpt-4o-mini` → `gpt-4o-mini-2024-07-18`).",
+            "example": "gpt-4o-mini-2024-07-18"
+          },
+          "choices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChatChoice"
+            },
+            "description": "List of generated responses. Contains one item for standard (non-streaming) single-completion requests."
+          },
+          "usage": {
+            "$ref": "#/components/schemas/UsageInfo"
+          }
+        }
+      },
+      "ErrorDetail": {
+        "type": "object",
+        "required": [
+          "message",
+          "type",
+          "code"
+        ],
+        "description": "Structured error payload. All error responses from this proxy use this shape.",
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "Human-readable description of what went wrong.",
+            "example": "Daily Budget Exceeded. Safety Valve Engaged."
+          },
+          "type": {
+            "type": "string",
+            "description": "Machine-readable error type for programmatic handling.",
+            "enum": [
+              "unauthorized",
+              "invalid_request",
+              "unknown_model",
+              "unknown_model_pricing",
+              "configuration_error",
+              "budget_limit_exceeded",
+              "not_implemented",
+              "upstream_error",
+              "internal_error",
+              "http_error"
+            ],
+            "example": "budget_limit_exceeded"
+          },
+          "code": {
+            "type": "integer",
+            "description": "HTTP status code associated with this error.",
+            "example": 429
+          }
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "description": "All error responses from this proxy are wrapped in this envelope.",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ErrorDetail"
+          }
+        }
+      },
+      "HealthResponse": {
+        "type": "object",
+        "required": [
+          "status",
+          "version",
+          "storage_backend",
+          "environment"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok"
+            ],
+            "description": "Service liveness status. Always `ok` if the endpoint responds.",
+            "example": "ok"
+          },
+          "version": {
+            "type": "string",
+            "description": "Proxy application version string.",
+            "example": "1.0.0"
+          },
+          "storage_backend": {
+            "type": "string",
+            "enum": [
+              "sqlite",
+              "json"
+            ],
+            "description": "Active persistence backend for spend tracking.",
+            "example": "sqlite"
+          },
+          "environment": {
+            "type": "string",
+            "enum": [
+              "development",
+              "production"
+            ],
+            "description": "Runtime environment the proxy is running in.",
+            "example": "production"
+          }
+        }
+      },
+      "BudgetStatusResponse": {
+        "type": "object",
+        "required": [
+          "key_id",
+          "utc_date",
+          "spent_usd",
+          "request_count",
+          "storage_backend"
+        ],
+        "description": "Current daily spend summary for the authenticated proxy key.",
+        "properties": {
+          "key_id": {
+            "type": "string",
+            "description": "Stable, non-secret identifier derived from the proxy API key via a one-way SHA-256 hash. Safe to log and display.",
+            "example": "key_a1b2c3d4e5f6"
+          },
+          "utc_date": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "description": "Current UTC calendar date (`YYYY-MM-DD`). This is the active billing period; spend resets to zero at UTC midnight.",
+            "example": "2026-03-06"
+          },
+          "spent_usd": {
+            "type": "string",
+            "description": "Accumulated spend for today in USD, serialized as a decimal string to preserve exact precision (e.g. `'0.00725'`). Use string comparison or a Decimal library for threshold checks.",
+            "example": "0.07250"
+          },
+          "request_count": {
+            "type": "integer",
+            "description": "Number of requests successfully forwarded to an upstream provider today.",
+            "example": 12
+          },
+          "budget_limit": {
+            "type": "string",
+            "nullable": true,
+            "description": "Effective daily budget limit in USD. Sourced from the `X-Budget-Limit` header if provided, otherwise from the server `DEFAULT_BUDGET_LIMIT`. `null` when no limit is configured.",
+            "example": "1.00"
+          },
+          "storage_backend": {
+            "type": "string",
+            "enum": [
+              "sqlite",
+              "json"
+            ],
+            "description": "Active persistence backend.",
+            "example": "sqlite"
+          }
+        }
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "Authentication failed. The `Authorization` header is missing, malformed, or contains an invalid proxy API key.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "examples": {
+              "missing_header": {
+                "summary": "Authorization header not sent",
+                "value": {
+                  "error": {
+                    "message": "Missing Authorization header.",
+                    "type": "unauthorized",
+                    "code": 401
+                  }
+                }
+              },
+              "malformed_header": {
+                "summary": "Header is not in Bearer format",
+                "value": {
+                  "error": {
+                    "message": "Authorization header must be: Bearer <token>.",
+                    "type": "unauthorized",
+                    "code": 401
+                  }
+                }
+              },
+              "invalid_key": {
+                "summary": "Proxy API key is incorrect",
+                "value": {
+                  "error": {
+                    "message": "Invalid proxy API key.",
+                    "type": "unauthorized",
+                    "code": 401
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "BadRequest": {
+        "description": "The request is invalid. Common causes: malformed `X-Budget-Limit` header, unrecognized model prefix, or model not present in the proxy's pricing table.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "examples": {
+              "invalid_budget_header": {
+                "summary": "X-Budget-Limit is not a valid decimal",
+                "value": {
+                  "error": {
+                    "message": "X-Budget-Limit value 'free' is not a valid decimal. Provide a positive USD amount, e.g. '1.50'.",
+                    "type": "invalid_request",
+                    "code": 400
+                  }
+                }
+              },
+              "negative_budget": {
+                "summary": "X-Budget-Limit is zero or negative",
+                "value": {
+                  "error": {
+                    "message": "X-Budget-Limit must be greater than zero. Provide a positive USD amount, e.g. '1.50'.",
+                    "type": "invalid_request",
+                    "code": 400
+                  }
+                }
+              },
+              "unknown_model": {
+                "summary": "Model prefix is not recognized",
+                "value": {
+                  "error": {
+                    "message": "Unknown model 'llama-3'. Supported prefixes: gpt-* (OpenAI), claude-* (Anthropic), gemini-* (Gemini).",
+                    "type": "unknown_model",
+                    "code": 400
+                  }
+                }
+              },
+              "no_pricing": {
+                "summary": "Model is not in the pricing table",
+                "value": {
+                  "error": {
+                    "message": "No pricing configuration found for model 'gpt-99'. Add it to PRICING_TABLE in app/pricing.py before using it.",
+                    "type": "unknown_model_pricing",
+                    "code": 400
+                  }
+                }
+              },
+              "provider_not_configured": {
+                "summary": "Provider API key not set on the proxy",
+                "value": {
+                  "error": {
+                    "message": "Anthropic API key is not configured on this proxy.",
+                    "type": "configuration_error",
+                    "code": 400
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "BudgetExceeded": {
+        "description": "Daily spending limit reached. The request was **blocked before calling the upstream provider** — no provider cost is incurred. The limit resets at UTC midnight.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "example": {
+              "error": {
+                "message": "Daily Budget Exceeded. Safety Valve Engaged.",
+                "type": "budget_limit_exceeded",
+                "code": 429
+              }
+            }
+          }
+        }
+      },
+      "StreamingNotSupported": {
+        "description": "Streaming is not yet supported by this proxy. Set `stream: false` or omit the field entirely.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "example": {
+              "error": {
+                "message": "Streaming (stream=true) is not supported by this proxy. Set stream=false or omit the field.",
+                "type": "not_implemented",
+                "code": 501
+              }
+            }
+          }
+        }
+      },
+      "UpstreamError": {
+        "description": "The upstream provider returned an HTTP error, timed out (60 s), or sent a malformed response. The proxy itself is healthy; the issue is with the provider.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "examples": {
+              "timeout": {
+                "summary": "Provider request timed out",
+                "value": {
+                  "error": {
+                    "message": "OpenAI request timed out after 60 seconds.",
+                    "type": "upstream_error",
+                    "code": 502
+                  }
+                }
+              },
+              "provider_http_error": {
+                "summary": "Provider returned a non-200 HTTP status",
+                "value": {
+                  "error": {
+                    "message": "Anthropic returned HTTP 529.",
+                    "type": "upstream_error",
+                    "code": 502
+                  }
+                }
+              },
+              "bad_json": {
+                "summary": "Provider returned a non-JSON body",
+                "value": {
+                  "error": {
+                    "message": "Gemini returned a non-JSON response body.",
+                    "type": "upstream_error",
+                    "code": 502
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "getHealth",
+        "summary": "Service health check",
+        "description": "Returns the service liveness status, application version, active storage backend, and runtime environment.\n\nThis endpoint does **not** require authentication and is suitable for load-balancer health probes.",
+        "tags": [
+          "Operations"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Service is healthy and running.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                },
+                "examples": {
+                  "production_sqlite": {
+                    "summary": "Railway production with SQLite",
+                    "value": {
+                      "status": "ok",
+                      "version": "1.0.0",
+                      "storage_backend": "sqlite",
+                      "environment": "production"
+                    }
+                  },
+                  "vercel_json": {
+                    "summary": "Vercel deployment with JSON fallback",
+                    "value": {
+                      "status": "ok",
+                      "version": "1.0.0",
+                      "storage_backend": "json",
+                      "environment": "production"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/budget/status": {
+      "get": {
+        "operationId": "getBudgetStatus",
+        "summary": "Daily spend status for the authenticated key",
+        "description": "Returns the accumulated USD spend and request count for the current UTC calendar day for the authenticated proxy key.\n\nUseful for dashboards, monitoring, or pre-flight checks before submitting expensive requests.\n\nThe optional `X-Budget-Limit` header is echoed back in the response as `budget_limit` for display purposes. It does **not** enforce a cap on this read-only endpoint.",
+        "tags": [
+          "Budget"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/XBudgetLimit"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Budget status retrieved successfully.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetStatusResponse"
+                },
+                "examples": {
+                  "fresh_day": {
+                    "summary": "No requests made yet today",
+                    "value": {
+                      "key_id": "key_a1b2c3d4e5f6",
+                      "utc_date": "2026-03-06",
+                      "spent_usd": "0",
+                      "request_count": 0,
+                      "budget_limit": "1.00",
+                      "storage_backend": "sqlite"
+                    }
+                  },
+                  "mid_day": {
+                    "summary": "Several requests already processed",
+                    "value": {
+                      "key_id": "key_a1b2c3d4e5f6",
+                      "utc_date": "2026-03-06",
+                      "spent_usd": "0.07250",
+                      "request_count": 12,
+                      "budget_limit": "1.00",
+                      "storage_backend": "sqlite"
+                    }
+                  },
+                  "no_limit_set": {
+                    "summary": "No budget limit configured",
+                    "value": {
+                      "key_id": "key_a1b2c3d4e5f6",
+                      "utc_date": "2026-03-06",
+                      "spent_usd": "2.41830",
+                      "request_count": 147,
+                      "budget_limit": null,
+                      "storage_backend": "sqlite"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/chat/completions": {
+      "post": {
+        "operationId": "createChatCompletion",
+        "summary": "Chat completions with budget enforcement",
+        "description": "OpenAI-compatible chat completions endpoint with daily budget enforcement.\n\n**Provider routing** (by model name prefix):\n| Prefix | Provider | Example |\n|--------|----------|---------|\n| `gpt-*` | OpenAI | `gpt-4o`, `gpt-4o-mini` |\n| `claude-*` | Anthropic | `claude-3-5-sonnet-20241022` |\n| `gemini-*` | Google Gemini | `gemini-1.5-flash` |\n\n**Request flow:**\n1. Authenticate proxy key\n2. Reject `stream=true` with 501\n3. Parse `X-Budget-Limit` header\n4. Verify model has a pricing table entry (400 if missing)\n5. Check accumulated daily spend — block with **429** if limit reached (no upstream call made)\n6. Forward request to upstream provider\n7. Calculate cost: `(prompt_tokens / 1000 × input_rate) + (completion_tokens / 1000 × output_rate)`\n8. Persist updated spend\n9. Return normalized **OpenAI-compatible** response\n\n**Cost tracking:** All arithmetic uses `Decimal` — no floating-point precision errors in billing.",
+        "tags": [
+          "Chat"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/XBudgetLimit"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatCompletionRequest"
+              },
+              "examples": {
+                "openai_minimal": {
+                  "summary": "OpenAI — minimal request",
+                  "value": {
+                    "model": "gpt-4o-mini",
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Say hello in one word."
+                      }
+                    ],
+                    "max_tokens": 10
+                  }
+                },
+                "openai_with_system": {
+                  "summary": "OpenAI — with system prompt and temperature",
+                  "value": {
+                    "model": "gpt-4o",
+                    "messages": [
+                      {
+                        "role": "system",
+                        "content": "You are a concise technical assistant."
+                      },
+                      {
+                        "role": "user",
+                        "content": "What is a Bloom filter?"
+                      }
+                    ],
+                    "temperature": 0.3,
+                    "max_tokens": 200
+                  }
+                },
+                "anthropic_basic": {
+                  "summary": "Anthropic — Claude 3.5 Haiku",
+                  "value": {
+                    "model": "claude-3-5-haiku-20241022",
+                    "messages": [
+                      {
+                        "role": "system",
+                        "content": "Be brief and direct."
+                      },
+                      {
+                        "role": "user",
+                        "content": "What is 2 + 2?"
+                      }
+                    ],
+                    "max_tokens": 20
+                  }
+                },
+                "gemini_basic": {
+                  "summary": "Gemini — Flash model",
+                  "value": {
+                    "model": "gemini-1.5-flash",
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Name the three primary colours."
+                      }
+                    ],
+                    "max_tokens": 50
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Chat completion generated and returned successfully. The response is normalized to OpenAI schema regardless of which upstream provider handled the request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatCompletionResponse"
+                },
+                "examples": {
+                  "openai_response": {
+                    "summary": "Successful OpenAI completion",
+                    "value": {
+                      "id": "chatcmpl-abc123xyz",
+                      "object": "chat.completion",
+                      "created": 1741212345,
+                      "model": "gpt-4o-mini-2024-07-18",
+                      "choices": [
+                        {
+                          "index": 0,
+                          "message": {
+                            "role": "assistant",
+                            "content": "Hello!"
+                          },
+                          "finish_reason": "stop"
+                        }
+                      ],
+                      "usage": {
+                        "prompt_tokens": 12,
+                        "completion_tokens": 3,
+                        "total_tokens": 15
+                      }
+                    }
+                  },
+                  "anthropic_normalized": {
+                    "summary": "Anthropic response normalized to OpenAI schema",
+                    "value": {
+                      "id": "msg_01XFDUDYJgAACzvnptvVoYEL",
+                      "object": "chat.completion",
+                      "created": 1741212400,
+                      "model": "claude-3-5-haiku-20241022",
+                      "choices": [
+                        {
+                          "index": 0,
+                          "message": {
+                            "role": "assistant",
+                            "content": "4"
+                          },
+                          "finish_reason": "stop"
+                        }
+                      ],
+                      "usage": {
+                        "prompt_tokens": 28,
+                        "completion_tokens": 1,
+                        "total_tokens": 29
+                      }
+                    }
+                  },
+                  "gemini_normalized": {
+                    "summary": "Gemini response normalized to OpenAI schema",
+                    "value": {
+                      "id": "a3f91bcd-1234-5678-abcd-ef0123456789",
+                      "object": "chat.completion",
+                      "created": 1741212500,
+                      "model": "gemini-1.5-flash",
+                      "choices": [
+                        {
+                          "index": 0,
+                          "message": {
+                            "role": "assistant",
+                            "content": "Red, blue, and yellow."
+                          },
+                          "finish_reason": "stop"
+                        }
+                      ],
+                      "usage": {
+                        "prompt_tokens": 9,
+                        "completion_tokens": 7,
+                        "total_tokens": 16
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "$ref": "#/components/responses/BudgetExceeded"
+          },
+          "501": {
+            "$ref": "#/components/responses/StreamingNotSupported"
+          },
+          "502": {
+            "$ref": "#/components/responses/UpstreamError"
+          }
+        }
+      }
+    }
+  }
+}
