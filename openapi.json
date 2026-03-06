@@ -1,4 +1,4 @@
-{
+https://ai-budget-proxy-production.up.railway.app{
   "openapi": "3.0.3",
   "info": {
     "title": "AI Budget Proxy",
@@ -19,7 +19,7 @@
       "description": "Railway production deployment (update URL after deploying)"
     },
     {
-      "url": "http://localhost:8000",
+      "url": "http://ai-budget-proxy-production.up.railway.app",
       "description": "Local development"
     }
   ],
